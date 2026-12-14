@@ -1,6 +1,7 @@
 #include "ui_language.h"
 #include "state_ui.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -92,15 +93,20 @@ static lv_obj_t *s_clock_time;
 static lv_obj_t *s_clock_date;
 static int s_clock_last_minute = -1;
 static uint32_t s_clock_seconds_zero;
-/* 第二套表盘：星屑（深色底 + 彩色碎屑喷发 + 点阵数字）。 */
-#define CLOCK_SPARK_PARTICLE_MAX 440u
+/* 第二套表盘：星屑（深色底 + 底部 1/5 彩色碎屑 + 七段点阵数字）。
+   数字按位掉落，哪位掉就溅起该位下方的碎屑；每颗粒子记住 home，落地即归位。 */
+#define CLOCK_SPARK_MAX 2300u
+#define CLOCK_SPARK_PILE_H (SCREEN_SIZE / 5)               /* 93 px */
+#define CLOCK_SPARK_PILE_TOP (SCREEN_SIZE - CLOCK_SPARK_PILE_H)
 typedef struct {
-    float x, y, vx, vy;
+    float x, y;
+    float hx, hy;      /* home 位置：落地直接回这里，堆形不会变薄 */
+    float vx, vy;
     uint8_t size;
     uint8_t color;
     bool rest;
 } clock_spark_particle_t;
-static clock_spark_particle_t s_clock_sparks[CLOCK_SPARK_PARTICLE_MAX];
+static clock_spark_particle_t *s_clock_sparks;
 static uint16_t s_clock_spark_count;
 static lv_obj_t *s_clock_cream_face;
 static lv_obj_t *s_clock_spark;
@@ -109,6 +115,16 @@ static lv_obj_t *s_clock_picker;
 static lv_obj_t *s_clock_thumb_spark;
 static uint8_t *s_clock_thumb_buf;
 static uint32_t s_clock_picker_shown_at;
+/* 星屑表盘的按位掉落动画 */
+static char s_spark_chars[4];
+static char s_spark_anim_from[4];
+static char s_spark_anim_to[4];
+static bool s_spark_anim_changed[4];
+static bool s_spark_anim_active;
+static bool s_spark_anim_impacted;
+static uint32_t s_spark_anim_t0;
+static int s_spark_last_minute = -1;
+static uint32_t s_spark_active_until;
 /* 0 = 奶油兔兔（默认），1 = 星屑。 */
 static uint8_t s_clock_face;
 /* 时钟屏显示期间定时插播表情：正在插播时为 true，到点自动回时钟。
@@ -2604,15 +2620,33 @@ static void build_dotii(void)
 #define CLOCK_TIME_TOP (CLOCK_TIME_BASELINE - (61 - 2))    /* ui_font_clock_93 */
 #define CLOCK_DATE_TOP (CLOCK_DATE_BASELINE - (25 - 6))    /* ui_font_detail_20 */
 
-/* ---- 星屑表盘：深色底 + 彩色碎屑喷发 + 点阵数字 -------------------
- * 粒子层用 PSRAM 里的 RGB565 canvas，直接写像素缓冲区（不走 lv_canvas_draw_rect），
- * 50 ms 一帧。缩略图复用同一套绘制函数，按比例缩小坐标，不额外烘焙位图。 */
+/* ---- 星屑表盘：深色底 + 底部 1/5 彩色碎屑 + 七段点阵数字 -----------
+ * 碎屑层画在 PSRAM 的 RGB565 canvas 上（直接写像素，不占 flash）。
+ * 数字按位掉落：只有变化的位下坠、没入碎屑、溅起该位下方的颗粒，再从上方补位。
+ * 每颗粒子记住 home 位置，落地即回原位，所以堆形永远不会变薄或留空档。
+ * 缩略图复用同一套绘制，按比例缩小坐标，不额外烘焙位图。 */
 #define SPARK_RGB(r, g, b) ((uint32_t)((((r) >> 3) << 11) | (((g) >> 2) << 5) | ((b) >> 3)))
+#define SPARK_INK SPARK_RGB(0xF7, 0xF9, 0xFB)
+#define SPARK_BG SPARK_RGB(0x1B, 0x1D, 0x1E)
+#define SPARK_GRAVITY 1950.0f
+#define SPARK_DROP_OLD 0.40f
+#define SPARK_SINK 0.10f
+#define SPARK_DROP_NEW 0.42f
+#define SPARK_SETTLE 0.18f
+#define SPARK_TOTAL (SPARK_DROP_OLD + SPARK_SINK + SPARK_DROP_NEW + SPARK_SETTLE)
+#define SPARK_AGITATION_MS 1900u
+#define SPARK_TIME_TOP 118
+#define SPARK_DIGIT_W 46
+#define SPARK_DIGIT_H 82
+#define SPARK_TIME_X 99              /* (466 - (222 + 46)) / 2 */
+#define SPARK_COLON_X 120
+static const int s_spark_slot_x[4] = {0, 60, 162, 222};
+/* 视频里是奶油感彩纸屑：白、浅黄、粉、浅蓝、浅绿、橙、淡紫 */
 static const uint32_t s_clock_spark_colors[] = {
-    SPARK_RGB(0xFF, 0x5C, 0x4D), SPARK_RGB(0xFF, 0xB0, 0x2E),
-    SPARK_RGB(0xFF, 0xE6, 0x6D), SPARK_RGB(0x4D, 0xDC, 0x9B),
-    SPARK_RGB(0x35, 0xC9, 0xF5), SPARK_RGB(0x8B, 0x7C, 0xFF),
-    SPARK_RGB(0xFF, 0x77, 0xB7), SPARK_RGB(0xF2, 0xF6, 0xFF),
+    SPARK_RGB(0xF6, 0xF3, 0xEA), SPARK_RGB(0xF7, 0xE7, 0xA8),
+    SPARK_RGB(0xF6, 0xC6, 0xA8), SPARK_RGB(0xF3, 0xB7, 0xC4),
+    SPARK_RGB(0xBC, 0xD9, 0xF0), SPARK_RGB(0xBF, 0xE3, 0xC8),
+    SPARK_RGB(0xF4, 0xA5, 0x8A), SPARK_RGB(0xE7, 0xD9, 0xF2),
 };
 /* 七段数码管：a 顶 / b 右上 / c 右下 / d 底 / e 左下 / f 左上 / g 中 */
 static const char *const s_clock_spark_segments[] = {
@@ -2620,143 +2654,265 @@ static const char *const s_clock_spark_segments[] = {
     "acdfg", "acdefg", "abc", "abcdefg", "abcdfg",
 };
 
-static inline void spark_put_px(uint8_t *buf, int w, int x, int y, uint32_t rgb565)
+static float spark_rand(void)
 {
-    if (x < 0 || y < 0 || x >= w || y >= w) return;
-    uint32_t offset = ((uint32_t)y * (uint32_t)w + (uint32_t)x) * 2u;
-    buf[offset] = (uint8_t)(rgb565 & 0xffu);
-    buf[offset + 1] = (uint8_t)(rgb565 >> 8);
+    return (float)(esp_random() % 10000u) / 10000.0f;
 }
 
-static void spark_fill_rect(uint8_t *buf, int w, int x, int y, int rw, int rh, uint32_t rgb565)
+static float spark_pile_surf(float x)
+{
+    /* 堆顶相对坐标：基准 5，起伏 ±7，避免顶边成直线 */
+    return 5.0f + sinf(x * 0.019f) * 4.0f + sinf(x * 0.0063f + 1.3f) * 3.0f;
+}
+
+static inline uint16_t *spark_px(uint8_t *buf, int w, int x, int y)
+{
+    if (x < 0 || y < 0 || x >= w || y >= w) return NULL;
+    return (uint16_t *)(void *)(buf + ((size_t)y * (size_t)w + (size_t)x) * 2u);
+}
+
+static void spark_fill(uint8_t *buf, int w, int x, int y, int rw, int rh, uint32_t rgb)
 {
     for (int yy = y; yy < y + rh; yy++) {
-        for (int xx = x; xx < x + rw; xx++) spark_put_px(buf, w, xx, yy, rgb565);
+        for (int xx = x; xx < x + rw; xx++) {
+            uint16_t *dst = spark_px(buf, w, xx, yy);
+            if (dst != NULL) *dst = (uint16_t)rgb;
+        }
     }
 }
 
-static void spark_reset(void)
+static void spark_blend(uint8_t *buf, int w, int x, int y, int rw, int rh,
+                        uint32_t rgb, float alpha)
 {
-    s_clock_spark_count = 320;
-    for (uint16_t i = 0; i < s_clock_spark_count; i++) {
-        clock_spark_particle_t *p = &s_clock_sparks[i];
-        p->x = 16.0f + (float)(esp_random() % 434);
-        p->y = 392.0f + (float)(esp_random() % 66);
+    if (alpha <= 0.01f) return;
+    if (alpha > 1.0f) alpha = 1.0f;
+    const uint32_t sr = (rgb >> 11) & 0x1Fu;
+    const uint32_t sg = (rgb >> 5) & 0x3Fu;
+    const uint32_t sb = rgb & 0x1Fu;
+    for (int yy = y; yy < y + rh; yy++) {
+        for (int xx = x; xx < x + rw; xx++) {
+            uint16_t *dst = spark_px(buf, w, xx, yy);
+            if (dst == NULL) continue;
+            const uint32_t dr = (*dst >> 11) & 0x1Fu;
+            const uint32_t dg = (*dst >> 5) & 0x3Fu;
+            const uint32_t db = *dst & 0x1Fu;
+            const uint32_t r = (uint32_t)((float)sr * alpha + (float)dr * (1.0f - alpha) + 0.5f);
+            const uint32_t g = (uint32_t)((float)sg * alpha + (float)dg * (1.0f - alpha) + 0.5f);
+            const uint32_t b = (uint32_t)((float)sb * alpha + (float)db * (1.0f - alpha) + 0.5f);
+            *dst = (uint16_t)((r << 11) | (g << 5) | b);
+        }
+    }
+}
+
+static void spark_seed(void)
+{
+    s_clock_spark_count = 0;
+    if (s_clock_sparks == NULL) return;
+
+    const float step = 5.0f;
+    for (int gy = 0; gy < CLOCK_SPARK_PILE_H / 5 + 3; gy++) {
+        for (int gx = 0; gx * 5 < SCREEN_SIZE + 5; gx++) {
+            if (s_clock_spark_count >= CLOCK_SPARK_MAX) break;
+            const float x = (float)(gx * 5) + (spark_rand() - 0.5f) * step * 1.4f + step * 0.5f;
+            const float y = spark_pile_surf(x) + (float)(gy * 5) +
+                            (spark_rand() - 0.5f) * step * 1.4f;
+            if (y > (float)CLOCK_SPARK_PILE_H + 4.0f) continue;
+            clock_spark_particle_t *p = &s_clock_sparks[s_clock_spark_count++];
+            p->x = p->hx = x;
+            p->y = p->hy = y;
+            p->vx = p->vy = 0.0f;
+            p->size = (uint8_t)(2.2f + spark_rand() * 3.2f);
+            p->color = (uint8_t)(esp_random() % 8u);
+            p->rest = true;
+        }
+    }
+    /* 表面再撒一层小的，盖住网格感、让顶边毛糙 */
+    for (int i = 0; i < 330 && s_clock_spark_count < CLOCK_SPARK_MAX; i++) {
+        const float x = spark_rand() * (float)SCREEN_SIZE;
+        const float y = spark_pile_surf(x) - 2.0f - spark_rand() * 8.0f;
+        clock_spark_particle_t *p = &s_clock_sparks[s_clock_spark_count++];
+        p->x = p->hx = x;
+        p->y = p->hy = y;
         p->vx = p->vy = 0.0f;
-        p->size = (uint8_t)(2 + esp_random() % 5);
-        p->color = (uint8_t)(esp_random() % 8);
+        p->size = (uint8_t)(1.8f + spark_rand() * 2.6f);
+        p->color = (uint8_t)(esp_random() % 8u);
         p->rest = true;
     }
 }
 
-static void spark_step(void)
+static void spark_physics(float dt)
 {
-    /* 持续从底部中心喷出碎屑；满了就回收一颗已落定的，保持总量恒定。 */
-    for (int i = 0; i < 3; i++) {
-        if (esp_random() % 100 >= 72) continue;
-        clock_spark_particle_t *p = NULL;
-        if (s_clock_spark_count < CLOCK_SPARK_PARTICLE_MAX) {
-            p = &s_clock_sparks[s_clock_spark_count++];
-        } else {
-            for (uint16_t j = 0; j < s_clock_spark_count; j++) {
-                if (s_clock_sparks[j].rest) { p = &s_clock_sparks[j]; break; }
-            }
-        }
-        if (p == NULL) continue;
-        p->x = SCREEN_SIZE / 2.0f + ((float)esp_random() / (float)UINT32_MAX - 0.5f) * 16.0f;
-        p->y = 388.0f;
-        p->vx = ((float)esp_random() / (float)UINT32_MAX - 0.5f) * 4.2f;
-        p->vy = -(3.4f + (float)esp_random() / (float)UINT32_MAX * 4.2f);
-        p->size = (uint8_t)(2 + esp_random() % 5);
-        p->color = (uint8_t)(esp_random() % 8);
-        p->rest = false;
-    }
     for (uint16_t i = 0; i < s_clock_spark_count; i++) {
         clock_spark_particle_t *p = &s_clock_sparks[i];
         if (p->rest) continue;
-        p->vy += 0.105f;
-        p->x += p->vx;
-        p->y += p->vy;
-        if (p->y > 388.0f + (float)(esp_random() % 70) || p->x < 8.0f ||
-            p->x > (float)SCREEN_SIZE - 8.0f) {
-            p->rest = true;
+        p->vy += SPARK_GRAVITY * dt;
+        p->x += p->vx * dt;
+        p->y += p->vy * dt;
+        if (p->x < 1.0f) { p->x = 1.0f; p->vx = -p->vx * 0.4f; }
+        if (p->x > (float)SCREEN_SIZE - 1.0f) {
+            p->x = (float)SCREEN_SIZE - 1.0f;
+            p->vx = -p->vx * 0.4f;
+        }
+        const float floor = spark_pile_surf(p->x) + spark_rand() * 52.0f;
+        if (p->y >= floor && p->vy > 0.0f) {
+            /* 落回各自原位（带极小扰动）：堆形立刻恢复，不留薄一层或空档 */
+            p->x = p->hx + (spark_rand() - 0.5f) * 2.4f;
+            p->y = p->hy + (spark_rand() - 0.5f) * 1.8f;
             p->vx = p->vy = 0.0f;
-            if (p->x < 10.0f) p->x = 10.0f;
-            if (p->x > (float)SCREEN_SIZE - 12.0f) p->x = (float)SCREEN_SIZE - 12.0f;
-            p->y = 390.0f + (float)(esp_random() % 64);
+            p->rest = true;
         }
     }
 }
 
-static void spark_draw_digit(uint8_t *buf, int w, int x, int y, char ch,
-                             int dw, int dh, float scale)
+static void spark_impact(float x0, float strength)
 {
-    int digit = ch >= '0' && ch <= '9' ? ch - '0' : 0;
+    const float y0 = spark_pile_surf(x0);
+    /* 全场都动：越靠近落点掀得越高，远处保底 16% 幅度 */
+    for (uint16_t i = 0; i < s_clock_spark_count; i++) {
+        clock_spark_particle_t *p = &s_clock_sparks[i];
+        const float dx = p->x - x0;
+        const float dy = p->y - y0;
+        const float d = sqrtf(dx * dx + dy * dy * 0.30f);
+        float f = 1.0f - d / 380.0f;
+        if (f < 0.0f) f = 0.0f;
+        const float near = 0.16f + f * 0.84f;
+        p->vy = -(70.0f + near * 620.0f * strength +
+                  spark_rand() * (30.0f + near * 100.0f));
+        p->vx = (dx / (fabsf(dx) + 30.0f)) * (35.0f + near * 320.0f) +
+                (spark_rand() - 0.5f) * (30.0f + near * 95.0f);
+        p->rest = false;
+    }
+    /* 落点附近再借一批表面颗粒：飞得更高更散 */
+    int extra = 8 + (int)(strength * 26.0f);
+    for (uint16_t i = 0; i < s_clock_spark_count && extra > 0; i++) {
+        clock_spark_particle_t *p = &s_clock_sparks[i];
+        if (!p->rest) continue;
+        if (fabsf(p->x - x0) > 120.0f) continue;
+        p->vy = -(300.0f + spark_rand() * 130.0f);
+        p->vx = (spark_rand() - 0.5f) * 280.0f;
+        p->rest = false;
+        extra--;
+    }
+    s_spark_active_until = lv_tick_get() + SPARK_AGITATION_MS;
+}
+
+/* 单段：按比例缩放 + 纵向压扁（回弹用），alpha < 1 时与背景混合 */
+static void spark_seg(uint8_t *buf, int w, int x, int y, int rw, int rh,
+                      float scale, float alpha, float squash, int anchor_y)
+{
+    int sy = (int)lroundf((float)(y - anchor_y) * squash + (float)anchor_y);
+    int sh = (int)lroundf((float)rh * squash);
+    const int sx = (int)lroundf((float)x * scale);
+    const int sw = (int)lroundf((float)rw * scale);
+    sy = (int)lroundf((float)sy * scale);
+    sh = (int)lroundf((float)sh * scale);
+    if (sw < 1) return;
+    if (sh < 1) sh = 1;
+    if (alpha >= 0.99f) spark_fill(buf, w, sx, sy, sw, sh, SPARK_INK);
+    else spark_blend(buf, w, sx, sy, sw, sh, SPARK_INK, alpha);
+}
+
+static void spark_digit(uint8_t *buf, int w, int x, int y, char ch,
+                        float scale, float alpha, float squash)
+{
+    const int digit = (ch >= '0' && ch <= '9') ? ch - '0' : 0;
     const char *segs = s_clock_spark_segments[digit];
-    int len = (int)((dw - 12) * scale);
-    int thick = (int)(7 * scale);
-    if (thick < 1) thick = 1;
-    int hh = (int)(dh * scale);
-    int xs = (int)(x * scale), ys = (int)(y * scale);
-    int sw = (int)(dw * scale);
-    const uint32_t ink = SPARK_RGB(0xF5, 0xF7, 0xFA);
+    const int bottom = y + SPARK_DIGIT_H;
     for (const char *s = segs; *s != '\0'; s++) {
         switch (*s) {
-        case 'a': spark_fill_rect(buf, w, xs + thick, ys, len, thick, ink); break;
-        case 'g': spark_fill_rect(buf, w, xs + thick, ys + hh / 2 - thick / 2, len, thick, ink); break;
-        case 'd': spark_fill_rect(buf, w, xs + thick, ys + hh - thick, len, thick, ink); break;
-        case 'f': spark_fill_rect(buf, w, xs, ys + thick, thick, hh / 2 - 2 * thick, ink); break;
-        case 'b': spark_fill_rect(buf, w, xs + sw - thick, ys + thick, thick, hh / 2 - 2 * thick, ink); break;
-        case 'e': spark_fill_rect(buf, w, xs, ys + hh / 2 + thick, thick, hh / 2 - 2 * thick, ink); break;
-        case 'c': spark_fill_rect(buf, w, xs + sw - thick, ys + hh / 2 + thick, thick, hh / 2 - 2 * thick, ink); break;
+        case 'a': spark_seg(buf, w, x + 6, y, 34, 7, scale, alpha, squash, bottom); break;
+        case 'b': spark_seg(buf, w, x + 39, y + 6, 7, 34, scale, alpha, squash, bottom); break;
+        case 'c': spark_seg(buf, w, x + 39, y + 42, 7, 34, scale, alpha, squash, bottom); break;
+        case 'd': spark_seg(buf, w, x + 6, y + 75, 34, 7, scale, alpha, squash, bottom); break;
+        case 'e': spark_seg(buf, w, x, y + 42, 7, 34, scale, alpha, squash, bottom); break;
+        case 'f': spark_seg(buf, w, x, y + 6, 7, 34, scale, alpha, squash, bottom); break;
+        case 'g': spark_seg(buf, w, x + 6, y + 37, 34, 7, scale, alpha, squash, bottom); break;
         default: break;
         }
     }
 }
 
-static void spark_render(uint8_t *buf, int w, float scale)
+static void spark_render(uint8_t *buf, int w, float scale, uint32_t now)
 {
-    const uint32_t bg = SPARK_RGB(0x1B, 0x1D, 0x1E);
-    const uint32_t glow = SPARK_RGB(0x25, 0x29, 0x2C);
-    const uint32_t dark = SPARK_RGB(0x16, 0x18, 0x19);
-    for (int y = 0; y < w; y++) {
-        for (int x = 0; x < w; x++) spark_put_px(buf, w, x, y, bg);
-    }
-    spark_fill_rect(buf, w, 0, (int)(70 * scale), w, (int)(320 * scale), glow);
-    spark_fill_rect(buf, w, 0, 0, w, (int)(70 * scale), dark);
+    const int px_w = (int)lroundf((float)SCREEN_SIZE * scale);
 
+    /* 背景：深灰 + 中心微亮（分层近似径向渐变，成本远低于逐像素） */
+    spark_fill(buf, w, 0, 0, w, w, SPARK_BG);
+    spark_fill(buf, w, 0, 0, w, (int)(70 * scale), SPARK_RGB(0x16, 0x18, 0x19));
+    const int inset = (int)(58 * scale);
+    spark_fill(buf, w, inset, (int)(58 * scale), px_w - inset * 2,
+               (int)(340 * scale), SPARK_RGB(0x22, 0x26, 0x29));
+    const int inset2 = (int)(118 * scale);
+    spark_fill(buf, w, inset2, (int)(108 * scale), px_w - inset2 * 2,
+               (int)(270 * scale), SPARK_RGB(0x26, 0x2A, 0x2D));
+
+    /* 数字：逐位按动画阶段绘制 */
+    char shown[4];
+    float yoff[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float alpha[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    float squash[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    if (s_spark_anim_active) {
+        const float t = (float)(now - s_spark_anim_t0) / 1000.0f;
+        for (int i = 0; i < 4; i++) {
+            if (!s_spark_anim_changed[i]) {
+                shown[i] = s_spark_anim_from[i];
+                continue;
+            }
+            if (t < SPARK_DROP_OLD) {
+                const float k = t / SPARK_DROP_OLD;
+                shown[i] = s_spark_anim_from[i];
+                yoff[i] = 186.0f * k * k;
+            } else if (t < SPARK_DROP_OLD + SPARK_SINK) {
+                const float k = (t - SPARK_DROP_OLD) / SPARK_SINK;
+                shown[i] = s_spark_anim_from[i];
+                yoff[i] = 186.0f + k * 54.0f;
+                alpha[i] = 1.0f - k;
+            } else if (t < SPARK_DROP_OLD + SPARK_SINK + SPARK_DROP_NEW) {
+                const float k = (t - SPARK_DROP_OLD - SPARK_SINK) / SPARK_DROP_NEW;
+                shown[i] = s_spark_anim_to[i];
+                yoff[i] = -230.0f + 230.0f * k * k;
+            } else {
+                float k = (t - SPARK_DROP_OLD - SPARK_SINK - SPARK_DROP_NEW) / SPARK_SETTLE;
+                if (k > 1.0f) k = 1.0f;
+                shown[i] = s_spark_anim_to[i];
+                squash[i] = 1.0f - sinf(k * 3.14159265f) * 0.12f;
+            }
+        }
+    } else {
+        memcpy(shown, s_spark_chars, 4);
+    }
+
+    for (int i = 0; i < 4; i++) {
+        spark_digit(buf, w, SPARK_TIME_X + s_spark_slot_x[i],
+                    SPARK_TIME_TOP + (int)lroundf(yoff[i]), shown[i],
+                    scale, alpha[i], squash[i]);
+    }
+    /* 冒号：不参与掉落 */
+    spark_fill(buf, w, (int)((SPARK_TIME_X + SPARK_COLON_X + 3) * scale),
+               (int)((SPARK_TIME_TOP + SPARK_DIGIT_H * 0.28f) * scale),
+               (int)lroundf(9 * scale), (int)lroundf(9 * scale), SPARK_INK);
+    spark_fill(buf, w, (int)((SPARK_TIME_X + SPARK_COLON_X + 3) * scale),
+               (int)((SPARK_TIME_TOP + SPARK_DIGIT_H * 0.66f) * scale),
+               (int)lroundf(9 * scale), (int)lroundf(9 * scale), SPARK_INK);
+
+    /* 碎屑：画在数字之后，下落的数字下半截会被堆挡住 */
+    const bool alive = (int32_t)(now - s_spark_active_until) < 0;
     for (uint16_t i = 0; i < s_clock_spark_count; i++) {
         const clock_spark_particle_t *p = &s_clock_sparks[i];
-        int size = (int)(p->size * scale);
-        if (size < 1) size = 1;
-        spark_fill_rect(buf, w, (int)(p->x * scale), (int)(p->y * scale),
-                        size, size, s_clock_spark_colors[p->color]);
-    }
-
-    char text[6];
-    time_t now = time(NULL);
-    struct tm local;
-    localtime_r(&now, &local);
-    if (local.tm_year >= 120) {
-        snprintf(text, sizeof(text), "%02d:%02d", local.tm_hour, local.tm_min);
-    } else {
-        snprintf(text, sizeof(text), "--:--");
-    }
-
-    const int digit_w = 46, digit_h = 82, gap = 14;
-    int x = (SCREEN_SIZE - 4 * digit_w - 3 * gap + 18) / 2;
-    const int y = 118;
-    for (int i = 0; i < 5; i++) {
-        if (text[i] == ':') {
-            spark_fill_rect(buf, w, (int)((x + 2) * scale), (int)((y + digit_h * 0.30f) * scale),
-                            (int)(9 * scale), (int)(9 * scale), SPARK_RGB(0xF5, 0xF7, 0xFA));
-            spark_fill_rect(buf, w, (int)((x + 2) * scale), (int)((y + digit_h * 0.68f) * scale),
-                            (int)(9 * scale), (int)(9 * scale), SPARK_RGB(0xF5, 0xF7, 0xFA));
-            x += 28;
-        } else {
-            spark_draw_digit(buf, w, x, y, text[i], digit_w, digit_h, scale);
-            x += digit_w + gap;
+        float jx = 0.0f, jy = 0.0f;
+        if (alive && p->rest) {
+            /* 缓慢游动：幅度约 2 px、周期几秒，看着是活的但不是翻腾 */
+            const float seed = (float)i * 0.618f;
+            jx = sinf((float)now * 0.0016f + seed) * 2.0f +
+                 sinf((float)now * 0.0043f + seed * 2.1f) * 0.7f;
+            jy = cosf((float)now * 0.0013f + seed * 1.7f) * 1.6f;
         }
+        int size = (int)lroundf((float)p->size * scale);
+        if (size < 1) size = 1;
+        spark_fill(buf, w,
+                   (int)lroundf((p->x + jx) * scale),
+                   (int)lroundf((float)(CLOCK_SPARK_PILE_TOP + p->y + jy) * scale),
+                   size, size, s_clock_spark_colors[p->color]);
     }
 }
 
@@ -2781,6 +2937,7 @@ static void clock_thumb_event(lv_event_t *event)
     s_clock_face = (uint8_t)(uintptr_t)lv_event_get_user_data(event);
     save_clock_face();
     clock_apply_face();
+    s_spark_last_minute = -1;
     if (s_clock_picker != NULL) lv_obj_add_flag(s_clock_picker, LV_OBJ_FLAG_HIDDEN);
 }
 
@@ -2798,7 +2955,7 @@ static void clock_show_picker(void)
     s_clock_picker_shown_at = lv_tick_get();
     lv_obj_clear_flag(s_clock_picker, LV_OBJ_FLAG_HIDDEN);
     if (s_clock_thumb_buf != NULL && s_clock_thumb_spark != NULL) {
-        spark_render(s_clock_thumb_buf, 168, 168.0f / (float)SCREEN_SIZE);
+        spark_render(s_clock_thumb_buf, 168, 168.0f / (float)SCREEN_SIZE, lv_tick_get());
         lv_obj_invalidate(s_clock_thumb_spark);
     }
 }
@@ -2806,11 +2963,81 @@ static void clock_show_picker(void)
 static void clock_spark_timer_cb(lv_timer_t *timer)
 {
     (void)timer;
-    if (s_current != s_clock || s_clock_face == 0 || s_clock_spark_buf == NULL) return;
+    if (s_current != s_clock || s_clock_face == 0 || s_clock_spark_buf == NULL ||
+        s_clock_sparks == NULL) return;
     if (s_clock_picker != NULL && !lv_obj_has_flag(s_clock_picker, LV_OBJ_FLAG_HIDDEN)) return;
-    spark_step();
-    spark_render(s_clock_spark_buf, SCREEN_SIZE, 1.0f);
-    lv_obj_invalidate(s_clock_spark);
+
+    const uint32_t now = lv_tick_get();
+    time_t stamp = time(NULL);
+    struct tm local;
+    localtime_r(&stamp, &local);
+
+    if (local.tm_year >= 120) {
+        char next[4] = {
+            (char)('0' + local.tm_hour / 10), (char)('0' + local.tm_hour % 10),
+            (char)('0' + local.tm_min / 10), (char)('0' + local.tm_min % 10),
+        };
+        const int minute_of_day = local.tm_hour * 60 + local.tm_min;
+        if (s_spark_last_minute < 0) {
+            memcpy(s_spark_chars, next, 4);
+            s_spark_last_minute = minute_of_day;
+            spark_render(s_clock_spark_buf, SCREEN_SIZE, 1.0f, now);
+            lv_obj_invalidate(s_clock_spark);
+            return;
+        }
+        if (!s_spark_anim_active && minute_of_day != s_spark_last_minute) {
+            memcpy(s_spark_anim_from, s_spark_chars, 4);
+            memcpy(s_spark_anim_to, next, 4);
+            bool any = false;
+            for (int i = 0; i < 4; i++) {
+                s_spark_anim_changed[i] = s_spark_anim_from[i] != s_spark_anim_to[i];
+                any = any || s_spark_anim_changed[i];
+            }
+            s_spark_last_minute = minute_of_day;
+            if (any) {
+                s_spark_anim_active = true;
+                s_spark_anim_impacted = false;
+                s_spark_anim_t0 = now;
+            } else {
+                memcpy(s_spark_chars, next, 4);
+            }
+        }
+    }
+
+    bool redraw = false;
+    if (s_spark_anim_active) {
+        const float t = (float)(now - s_spark_anim_t0) / 1000.0f;
+        if (!s_spark_anim_impacted && t >= SPARK_DROP_OLD) {
+            s_spark_anim_impacted = true;
+            for (int i = 0; i < 4; i++) {
+                if (!s_spark_anim_changed[i]) continue;
+                /* 喷发中心正对掉落的那个数字位 */
+                spark_impact((float)(SPARK_TIME_X + s_spark_slot_x[i]) + SPARK_DIGIT_W * 0.5f,
+                             (i >= 2) ? 0.65f : 0.55f);
+            }
+        }
+        if (t >= SPARK_TOTAL) {
+            memcpy(s_spark_chars, s_spark_anim_to, 4);
+            s_spark_anim_active = false;
+        }
+        spark_physics(0.05f);
+        redraw = true;
+    } else {
+        /* 动画结束后还有碎屑没落定就继续算，全静止就停刷 */
+        bool moving = false;
+        for (uint16_t i = 0; i < s_clock_spark_count; i++) {
+            if (!s_clock_sparks[i].rest) { moving = true; break; }
+        }
+        if (moving) {
+            spark_physics(0.05f);
+            redraw = true;
+        }
+    }
+
+    if (redraw) {
+        spark_render(s_clock_spark_buf, SCREEN_SIZE, 1.0f, now);
+        lv_obj_invalidate(s_clock_spark);
+    }
 }
 
 static void clock_touch_event(lv_event_t *event)
@@ -2914,13 +3141,15 @@ static void build_clock(void)
     lv_obj_set_size(s_clock_spark, SCREEN_SIZE, SCREEN_SIZE);
     lv_obj_center(s_clock_spark);
     lv_obj_remove_flag(s_clock_spark, LV_OBJ_FLAG_CLICKABLE);
+    s_clock_sparks = (clock_spark_particle_t *)heap_caps_malloc(
+        sizeof(clock_spark_particle_t) * CLOCK_SPARK_MAX, MALLOC_CAP_SPIRAM);
     s_clock_spark_buf = (uint8_t *)heap_caps_malloc(
         (size_t)SCREEN_SIZE * SCREEN_SIZE * 2u, MALLOC_CAP_SPIRAM);
     if (s_clock_spark_buf != NULL) {
         lv_canvas_set_buffer(s_clock_spark, s_clock_spark_buf,
                              SCREEN_SIZE, SCREEN_SIZE, LV_COLOR_FORMAT_RGB565);
-        spark_reset();
-        spark_render(s_clock_spark_buf, SCREEN_SIZE, 1.0f);
+        spark_seed();
+        spark_render(s_clock_spark_buf, SCREEN_SIZE, 1.0f, lv_tick_get());
     }
 
     /* 长按弹出层：两个略小的圆形缩略图，共用同一套表盘绘制。 */
@@ -2966,7 +3195,7 @@ static void build_clock(void)
     s_clock_thumb_buf = (uint8_t *)heap_caps_malloc(168u * 168u * 2u, MALLOC_CAP_SPIRAM);
     if (s_clock_thumb_buf != NULL) {
         lv_canvas_set_buffer(s_clock_thumb_spark, s_clock_thumb_buf, 168, 168, LV_COLOR_FORMAT_RGB565);
-        spark_render(s_clock_thumb_buf, 168, 168.0f / (float)SCREEN_SIZE);
+        spark_render(s_clock_thumb_buf, 168, 168.0f / (float)SCREEN_SIZE, lv_tick_get());
     }
 
     lv_timer_create(clock_spark_timer_cb, 50, NULL);
@@ -2985,6 +3214,7 @@ static void show_clock(void)
     s_clock_peeking = false;
     /* 立刻填一次时间，避免切进来先空一拍。 */
     clock_refresh();
+    s_spark_last_minute = -1;   /* 下一帧 timer 会按当前时间重绘星屑面 */
     load_screen(s_clock, false);
 }
 
