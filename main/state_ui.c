@@ -15,6 +15,7 @@
 #include "esp_app_desc.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_random.h"
 #include "esp_system.h"
 #include "lvgl.h"
 #include "src/misc/cache/instance/lv_image_cache.h"
